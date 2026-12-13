@@ -88,7 +88,7 @@ python3 jadiv-timelapse_cli.py ~/photos/night1 ~/videos/night1.mp4 --fps 24 --re
 | `--no-watermark` | do not append the closing watermark |
 | `-q` / `--quiet` | print only errors |
 
-Exit codes: `0` success, `1` rendering failed, `130` interrupted with Ctrl+C. The output must be an `.mp4` file.
+Exit codes: `0` success, `1` rendering failed, `130` interrupted with Ctrl+C, SIGTERM, or SIGHUP (where supported). The output must be an `.mp4` file.
 
 ### Desktop Plus version (PyQt5) — recommended
 

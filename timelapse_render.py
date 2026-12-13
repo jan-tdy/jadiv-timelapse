@@ -265,7 +265,7 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
       `compute_target_resolution`).
     - `sort_mode`: frame order, one of the modes in `timelapse_core.SORT_MODES`.
     - `on_progress(percent, text)`: optional, called after each processed frame.
-    - `is_cancelled()`: optional, polled before each frame; returning True aborts rendering.
+    - `is_cancelled()`: optional, polled during rendering and before publication; returning True aborts rendering.
 
     The video is written beside `output_file` and only moved into place once it is complete,
     so a failed or cancelled render never truncates an existing video.
@@ -281,6 +281,9 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
         if on_progress is not None:
             on_progress(percent, text)
 
+    def cancelled():
+        return is_cancelled is not None and is_cancelled()
+
     images = sort_image_paths(find_images(input_folder), sort_mode)
     if not images:
         raise TimelapseError("Error: No images were found in the selected folder.")
@@ -288,6 +291,8 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
     # Video dimensions come from the first photo (in frame order) that can be decoded
     first_frame = None
     for image_path in images:
+        if cancelled():
+            raise TimelapseCancelled("Processing was cancelled.")
         first_frame = imread_unicode(image_path)
         if first_frame is not None:
             break
@@ -320,7 +325,7 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
         try:
             total_images = len(images)
             for i, image_path in enumerate(images):
-                if is_cancelled is not None and is_cancelled():
+                if cancelled():
                     was_cancelled = True
                     break
 
@@ -344,6 +349,8 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
                 progress_percent = int(((i + 1) / total_images) * 100)
                 report(progress_percent, f"Processed: {i + 1} / {total_images}")
 
+            was_cancelled = was_cancelled or cancelled()
+
             # Every photo was unreadable (the first readable one was already checked above,
             # so this only happens if the photos changed on disk while rendering)
             if frames_written == 0 and not was_cancelled and not write_failed:
@@ -356,6 +363,9 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
                 outro_frame = build_outro_frame(target_width, target_height)
                 outro_frame_count = max(round(fps * OUTRO_DURATION_SECONDS), 1)
                 for _ in range(outro_frame_count):
+                    if cancelled():
+                        was_cancelled = True
+                        break
                     try:
                         video.write(outro_frame)
                     except (BrokenPipeError, OSError):
@@ -366,17 +376,21 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
             video.terminate()
             raise
 
-        if was_cancelled:
+        if was_cancelled or cancelled():
             video.terminate()
             raise TimelapseCancelled("Processing was cancelled.")
 
         video.release()
+        if cancelled():
+            raise TimelapseCancelled("Processing was cancelled.")
         if write_failed or video.returncode != 0:
             raise TimelapseError(f"Error: FFmpeg failed while creating the video.\n{video.error_output}")
 
         # Publish only a complete video, preserving any previous output on failure.
         # Apply the mode on the temp inode first: replace keeps that inode's mode.
         os.chmod(tmp_output_file, _published_file_mode(output_file))
+        if cancelled():
+            raise TimelapseCancelled("Processing was cancelled.")
         os.replace(tmp_output_file, output_file)
         tmp_output_file = None
     finally:
