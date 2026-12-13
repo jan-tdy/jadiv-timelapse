@@ -104,7 +104,7 @@ def test_no_readable_photos_fails_and_keeps_existing_output(tmp_path):
 class _FailingFfmpegWriter:
     """Stands in for FFmpeg: leaves a partial file behind and then reports a failure."""
 
-    def __init__(self, output_file, fps, size):
+    def __init__(self, output_file, fps, size, is_cancelled=None):
         with open(output_file, "wb") as f:
             f.write(b"partial")
         self.returncode = 1
@@ -141,7 +141,7 @@ def test_ffmpeg_failure_keeps_existing_output_and_removes_partial_file(tmp_path,
 class _StubFfmpegWriter:
     """Writes a stand-in file and reports success, so mode checks do not encode video."""
 
-    def __init__(self, output_file, fps, size):
+    def __init__(self, output_file, fps, size, is_cancelled=None):
         with open(output_file, "wb") as handle:
             handle.write(b"video-bytes")
         self.returncode = 0

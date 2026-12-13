@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 import cv2
@@ -153,7 +154,7 @@ class FfmpegVideoWriter:
     encoding uses FFmpeg, which frames are streamed to over a pipe.
     """
 
-    def __init__(self, output_file, fps, size):
+    def __init__(self, output_file, fps, size, is_cancelled=None):
         width, height = size
         ffmpeg_exe = shutil.which("ffmpeg")
         if ffmpeg_exe is None:
@@ -186,6 +187,8 @@ class FfmpegVideoWriter:
         self._stderr_chunks = []
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
+        self._is_cancelled = is_cancelled
+        self._io_worker = ThreadPoolExecutor(max_workers=1) if is_cancelled is not None else None
 
     def _drain_stderr(self):
         try:
@@ -194,15 +197,32 @@ class FfmpegVideoWriter:
         except (ValueError, OSError):
             pass
 
-    def write(self, frame):
-        self._process.stdin.write(frame.tobytes())
+    def _run_io(self, operation, *args):
+        if self._io_worker is None:
+            return operation(*args)
 
-    def release(self):
+        # Keep polling on the render thread even if a full pipe or wait() blocks.
+        future = self._io_worker.submit(operation, *args)
+        while not wait([future], timeout=0.1).done:
+            if self._is_cancelled():
+                self._process.kill()
+                raise TimelapseCancelled("Processing was cancelled.")
+        return future.result()
+
+    def write(self, frame):
+        self._run_io(self._process.stdin.write, frame.tobytes())
+
+    def _finish_encoding(self):
         try:
             self._process.stdin.close()
         except OSError:
             pass
         self._process.wait()
+
+    def release(self):
+        self._run_io(self._finish_encoding)
+        if self._io_worker is not None:
+            self._io_worker.shutdown()
         self._stderr_thread.join()
         self.error_output = b"".join(self._stderr_chunks).decode("utf-8", errors="replace")
 
@@ -213,6 +233,12 @@ class FfmpegVideoWriter:
         except subprocess.TimeoutExpired:
             self._process.kill()
             self._process.wait()
+        if self._io_worker is not None:
+            self._io_worker.shutdown()
+        try:
+            self._process.stdin.close()
+        except OSError:
+            pass
         self._stderr_thread.join(timeout=5)
 
     @property
@@ -296,6 +322,8 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
         first_frame = imread_unicode(image_path)
         if first_frame is not None:
             break
+    if cancelled():
+        raise TimelapseCancelled("Processing was cancelled.")
     if first_frame is None:
         raise TimelapseError(_no_readable_photos_message(len(images)))
 
@@ -314,7 +342,7 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
 
     try:
         try:
-            video = FfmpegVideoWriter(tmp_output_file, fps, (target_width, target_height))
+            video = FfmpegVideoWriter(tmp_output_file, fps, (target_width, target_height), is_cancelled)
         except OSError as e:
             raise TimelapseError(f"Error: Failed to start FFmpeg to create the video.\n{e}") from e
 
@@ -371,16 +399,14 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
                     except (BrokenPipeError, OSError):
                         write_failed = True
                         break
+            if was_cancelled or cancelled():
+                raise TimelapseCancelled("Processing was cancelled.")
+            video.release()
         except BaseException:
             # Unexpected error or Ctrl+C: stop FFmpeg right away instead of waiting for it
             video.terminate()
             raise
 
-        if was_cancelled or cancelled():
-            video.terminate()
-            raise TimelapseCancelled("Processing was cancelled.")
-
-        video.release()
         if cancelled():
             raise TimelapseCancelled("Processing was cancelled.")
         if write_failed or video.returncode != 0:
