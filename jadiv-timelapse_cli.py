@@ -5,10 +5,11 @@ and observatory automation.
 Example:
     python3 jadiv-timelapse_cli.py ~/photos/night1 ~/videos/night1.mp4 --fps 24 --resolution fullhd --sort exif
 
-Exit codes: 0 success, 1 rendering failed, 130 interrupted (Ctrl+C).
+Exit codes: 0 success, 1 rendering failed, 130 interrupted (Ctrl+C, SIGTERM, or SIGHUP where supported).
 """
 import argparse
 import os
+import signal
 import sys
 
 from timelapse_core import SORT_MODES, SORT_NAME
@@ -68,6 +69,11 @@ def main(argv=None):
     validate_args(parser, args)
 
     last_reported = [-1]
+    cancelled = False
+
+    def request_cancel(signum, frame):
+        nonlocal cancelled
+        cancelled = True
 
     def on_progress(percent, text):
         # Print a line roughly every 10 % (plus the final one), not for every frame
@@ -78,7 +84,14 @@ def main(argv=None):
             last_reported[0] = bucket
             print(f"[{percent:3d}%] {text}", file=sys.stderr, flush=True)
 
+    previous_handlers = {}
     try:
+        # Let the renderer own FFmpeg and temporary-file cleanup, rather than
+        # unwinding it asynchronously from the signal handler.
+        for name in ("SIGTERM", "SIGHUP"):
+            if hasattr(signal, name):
+                signum = getattr(signal, name)
+                previous_handlers[signum] = signal.signal(signum, request_cancel)
         result = render_timelapse(
             args.input_folder,
             args.output,
@@ -87,6 +100,7 @@ def main(argv=None):
             add_watermark=not args.no_watermark,
             sort_mode=args.sort,
             on_progress=on_progress,
+            is_cancelled=lambda: cancelled,
         )
     except TimelapseCancelled as e:
         print(str(e), file=sys.stderr)
@@ -100,6 +114,9 @@ def main(argv=None):
     except Exception as e:  # unexpected failure (e.g. Pillow missing for --sort exif)
         print(f"An error occurred during generation:\n{e}", file=sys.stderr)
         return EXIT_FAILED
+    finally:
+        for signum, previous in previous_handlers.items():
+            signal.signal(signum, previous)
 
     # Printed even with --quiet: the video is missing photos and the user needs to know which
     skipped_note = skipped_frames_message(result)

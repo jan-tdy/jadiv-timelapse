@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 import cv2
@@ -153,7 +154,7 @@ class FfmpegVideoWriter:
     encoding uses FFmpeg, which frames are streamed to over a pipe.
     """
 
-    def __init__(self, output_file, fps, size):
+    def __init__(self, output_file, fps, size, is_cancelled=None):
         width, height = size
         ffmpeg_exe = shutil.which("ffmpeg")
         if ffmpeg_exe is None:
@@ -186,6 +187,8 @@ class FfmpegVideoWriter:
         self._stderr_chunks = []
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
+        self._is_cancelled = is_cancelled
+        self._io_worker = ThreadPoolExecutor(max_workers=1) if is_cancelled is not None else None
 
     def _drain_stderr(self):
         try:
@@ -194,15 +197,32 @@ class FfmpegVideoWriter:
         except (ValueError, OSError):
             pass
 
-    def write(self, frame):
-        self._process.stdin.write(frame.tobytes())
+    def _run_io(self, operation, *args):
+        if self._io_worker is None:
+            return operation(*args)
 
-    def release(self):
+        # Keep polling on the render thread even if a full pipe or wait() blocks.
+        future = self._io_worker.submit(operation, *args)
+        while not wait([future], timeout=0.1).done:
+            if self._is_cancelled():
+                self._process.kill()
+                raise TimelapseCancelled("Processing was cancelled.")
+        return future.result()
+
+    def write(self, frame):
+        self._run_io(self._process.stdin.write, frame.tobytes())
+
+    def _finish_encoding(self):
         try:
             self._process.stdin.close()
         except OSError:
             pass
         self._process.wait()
+
+    def release(self):
+        self._run_io(self._finish_encoding)
+        if self._io_worker is not None:
+            self._io_worker.shutdown()
         self._stderr_thread.join()
         self.error_output = b"".join(self._stderr_chunks).decode("utf-8", errors="replace")
 
@@ -213,6 +233,12 @@ class FfmpegVideoWriter:
         except subprocess.TimeoutExpired:
             self._process.kill()
             self._process.wait()
+        if self._io_worker is not None:
+            self._io_worker.shutdown()
+        try:
+            self._process.stdin.close()
+        except OSError:
+            pass
         self._stderr_thread.join(timeout=5)
 
     @property
@@ -265,7 +291,7 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
       `compute_target_resolution`).
     - `sort_mode`: frame order, one of the modes in `timelapse_core.SORT_MODES`.
     - `on_progress(percent, text)`: optional, called after each processed frame.
-    - `is_cancelled()`: optional, polled before each frame; returning True aborts rendering.
+    - `is_cancelled()`: optional, polled during rendering and before publication; returning True aborts rendering.
 
     The video is written beside `output_file` and only moved into place once it is complete,
     so a failed or cancelled render never truncates an existing video.
@@ -281,6 +307,9 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
         if on_progress is not None:
             on_progress(percent, text)
 
+    def cancelled():
+        return is_cancelled is not None and is_cancelled()
+
     images = sort_image_paths(find_images(input_folder), sort_mode)
     if not images:
         raise TimelapseError("Error: No images were found in the selected folder.")
@@ -288,9 +317,13 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
     # Video dimensions come from the first photo (in frame order) that can be decoded
     first_frame = None
     for image_path in images:
+        if cancelled():
+            raise TimelapseCancelled("Processing was cancelled.")
         first_frame = imread_unicode(image_path)
         if first_frame is not None:
             break
+    if cancelled():
+        raise TimelapseCancelled("Processing was cancelled.")
     if first_frame is None:
         raise TimelapseError(_no_readable_photos_message(len(images)))
 
@@ -309,7 +342,7 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
 
     try:
         try:
-            video = FfmpegVideoWriter(tmp_output_file, fps, (target_width, target_height))
+            video = FfmpegVideoWriter(tmp_output_file, fps, (target_width, target_height), is_cancelled)
         except OSError as e:
             raise TimelapseError(f"Error: Failed to start FFmpeg to create the video.\n{e}") from e
 
@@ -320,7 +353,7 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
         try:
             total_images = len(images)
             for i, image_path in enumerate(images):
-                if is_cancelled is not None and is_cancelled():
+                if cancelled():
                     was_cancelled = True
                     break
 
@@ -344,6 +377,8 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
                 progress_percent = int(((i + 1) / total_images) * 100)
                 report(progress_percent, f"Processed: {i + 1} / {total_images}")
 
+            was_cancelled = was_cancelled or cancelled()
+
             # Every photo was unreadable (the first readable one was already checked above,
             # so this only happens if the photos changed on disk while rendering)
             if frames_written == 0 and not was_cancelled and not write_failed:
@@ -356,27 +391,32 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
                 outro_frame = build_outro_frame(target_width, target_height)
                 outro_frame_count = max(round(fps * OUTRO_DURATION_SECONDS), 1)
                 for _ in range(outro_frame_count):
+                    if cancelled():
+                        was_cancelled = True
+                        break
                     try:
                         video.write(outro_frame)
                     except (BrokenPipeError, OSError):
                         write_failed = True
                         break
+            if was_cancelled or cancelled():
+                raise TimelapseCancelled("Processing was cancelled.")
+            video.release()
         except BaseException:
             # Unexpected error or Ctrl+C: stop FFmpeg right away instead of waiting for it
             video.terminate()
             raise
 
-        if was_cancelled:
-            video.terminate()
+        if cancelled():
             raise TimelapseCancelled("Processing was cancelled.")
-
-        video.release()
         if write_failed or video.returncode != 0:
             raise TimelapseError(f"Error: FFmpeg failed while creating the video.\n{video.error_output}")
 
         # Publish only a complete video, preserving any previous output on failure.
         # Apply the mode on the temp inode first: replace keeps that inode's mode.
         os.chmod(tmp_output_file, _published_file_mode(output_file))
+        if cancelled():
+            raise TimelapseCancelled("Processing was cancelled.")
         os.replace(tmp_output_file, output_file)
         tmp_output_file = None
     finally:
