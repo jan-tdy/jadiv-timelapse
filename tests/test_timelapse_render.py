@@ -198,3 +198,54 @@ def test_skipped_frames_message_lists_names_and_counts_the_rest():
     assert message.startswith("7 of 10 photos could not be read and were left out of the video: bad0.jpg")
     assert message.endswith("and 2 more.")
     assert skipped_frames_message(RenderResult(frames_written=3, skipped_images=())) == ""
+
+
+def _frames(video_path):
+    cap = cv2.VideoCapture(str(video_path))
+    frames = []
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        frames.append(frame)
+    cap.release()
+    return frames
+
+
+def test_parallel_render_matches_serial_frame_order_and_content(tmp_path):
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    for n in range(12):
+        _solid(photos / f"f{n:02d}.png", (n * 20, 255 - n * 20, 40))
+    (photos / "f05x.png").write_bytes(b"broken")  # skipped photo in the middle
+
+    outputs = {}
+    for jobs in (1, 4):
+        out = tmp_path / f"out{jobs}.mp4"
+        result = render_timelapse(str(photos), str(out), 5, "original",
+                                  add_watermark=False, jobs=jobs)
+        assert result.frames_written == 12
+        assert [os.path.basename(p) for p in result.skipped_images] == ["f05x.png"]
+        outputs[jobs] = _frames(out)
+
+    assert len(outputs[1]) == len(outputs[4]) == 12
+    for a, b in zip(outputs[1], outputs[4]):
+        assert np.array_equal(a, b)
+
+
+def test_cancellation_stops_parallel_render(tmp_path):
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    for n in range(20):
+        _solid(photos / f"f{n:02d}.png", (n * 10, 0, 0))
+    out = tmp_path / "out.mp4"
+    calls = []
+
+    def is_cancelled():
+        calls.append(1)
+        return len(calls) > 8
+
+    from timelapse_render import TimelapseCancelled
+    with pytest.raises(TimelapseCancelled):
+        render_timelapse(str(photos), str(out), 5, "original", is_cancelled=is_cancelled, jobs=4)
+    assert not out.exists()

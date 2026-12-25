@@ -47,6 +47,8 @@ def build_parser():
         help="frame order: name (default), exif (capture date, falls back to file date), mtime (file date)",
     )
     parser.add_argument("--no-watermark", action="store_true", help="do not append the closing watermark")
+    parser.add_argument("-j", "--jobs", type=int, default=None, metavar="N",
+                        help="threads that decode/resize photos ahead of FFmpeg (default: min(4, CPU count))")
     parser.add_argument("-q", "--quiet", action="store_true", help="print only errors")
     return parser
 
@@ -58,6 +60,8 @@ def validate_args(parser, args):
         parser.error(f"input folder does not exist: {args.input_folder}")
     if not args.output.lower().endswith(".mp4"):
         parser.error("output must be an .mp4 file")
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be at least 1")
     output_dir = os.path.dirname(os.path.abspath(args.output))
     if not os.path.isdir(output_dir):
         parser.error(f"output folder does not exist: {output_dir}")
@@ -99,6 +103,7 @@ def main(argv=None):
             RESOLUTIONS[args.resolution],
             add_watermark=not args.no_watermark,
             sort_mode=args.sort,
+            jobs=args.jobs,
             on_progress=on_progress,
             is_cancelled=lambda: cancelled,
         )

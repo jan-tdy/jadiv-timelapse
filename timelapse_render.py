@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
@@ -283,8 +284,13 @@ def _published_file_mode(output_file):
         return _new_file_mode(os.path.dirname(os.path.abspath(output_file)))
 
 
+def _default_jobs():
+    return max(1, min(4, os.cpu_count() or 1))
+
+
 def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
-                     add_watermark=True, sort_mode="name", on_progress=None, is_cancelled=None):
+                     add_watermark=True, sort_mode="name", on_progress=None, is_cancelled=None,
+                     jobs=None):
     """Renders the photos in `input_folder` into the video `output_file`.
 
     - `resolution_choice`: a resolution label, e.g. "Full HD (Smooth playback)" (see
@@ -292,6 +298,8 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
     - `sort_mode`: frame order, one of the modes in `timelapse_core.SORT_MODES`.
     - `on_progress(percent, text)`: optional, called after each processed frame.
     - `is_cancelled()`: optional, polled during rendering and before publication; returning True aborts rendering.
+    - `jobs`: number of worker threads that decode/resize photos ahead of the FFmpeg writer
+      (default: min(4, CPU count)). Frame order in the video is never affected.
 
     The video is written beside `output_file` and only moved into place once it is complete,
     so a failed or cancelled render never truncates an existing video.
@@ -316,7 +324,8 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
 
     # Video dimensions come from the first photo (in frame order) that can be decoded
     first_frame = None
-    for image_path in images:
+    first_index = 0
+    for first_index, image_path in enumerate(images):
         if cancelled():
             raise TimelapseCancelled("Processing was cancelled.")
         first_frame = imread_unicode(image_path)
@@ -352,30 +361,47 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
         skipped_images = []
         try:
             total_images = len(images)
-            for i, image_path in enumerate(images):
-                if cancelled():
-                    was_cancelled = True
-                    break
+            workers = max(1, int(jobs)) if jobs else _default_jobs()
 
-                img = imread_unicode(image_path)
-                if img is None:
-                    # Unreadable photo: leave it out, but still count it so progress moves on
-                    skipped_images.append(image_path)
-                else:
-                    # Scale down while preserving aspect ratio and framing (INTER_AREA is
-                    # best for downscaling quality)
-                    if img.shape[:2] != (target_height, target_width):
-                        img = letterbox_resize(img, target_width, target_height)
+            def load_frame(index):
+                # Decode + letterbox off the main thread (OpenCV releases the GIL).
+                # Scale down while preserving aspect ratio and framing (INTER_AREA is
+                # best for downscaling quality)
+                img = first_frame if index == first_index else imread_unicode(images[index])
+                if img is not None and img.shape[:2] != (target_height, target_width):
+                    img = letterbox_resize(img, target_width, target_height)
+                return img
 
-                    try:
-                        video.write(img)
-                    except (BrokenPipeError, OSError):
-                        write_failed = True
+            window = workers * 2  # bounded look-ahead keeps memory in check for 4K+ frames
+            pending = deque()
+            next_submit = 0
+            executor = ThreadPoolExecutor(max_workers=workers)
+            try:
+                for i, image_path in enumerate(images):
+                    if cancelled():
+                        was_cancelled = True
                         break
-                    frames_written += 1
 
-                progress_percent = int(((i + 1) / total_images) * 100)
-                report(progress_percent, f"Processed: {i + 1} / {total_images}")
+                    while next_submit < total_images and len(pending) < window:
+                        pending.append(executor.submit(load_frame, next_submit))
+                        next_submit += 1
+                    img = pending.popleft().result()
+
+                    if img is None:
+                        # Unreadable photo: leave it out, but still count it so progress moves on
+                        skipped_images.append(image_path)
+                    else:
+                        try:
+                            video.write(img)
+                        except (BrokenPipeError, OSError):
+                            write_failed = True
+                            break
+                        frames_written += 1
+
+                    progress_percent = int(((i + 1) / total_images) * 100)
+                    report(progress_percent, f"Processed: {i + 1} / {total_images}")
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
 
             was_cancelled = was_cancelled or cancelled()
 
