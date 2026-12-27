@@ -288,6 +288,22 @@ def _default_jobs():
     return max(1, min(4, os.cpu_count() or 1))
 
 
+def validate_paths(input_folder, output_file):
+    """Checks the input folder and output file up front. Raises TimelapseError (user-facing)
+    before any decoding or encoding starts. Shared by render_timelapse() and the CLI."""
+    if not input_folder or not os.path.isdir(input_folder):
+        raise TimelapseError(f"The input folder does not exist: {input_folder}")
+    if not output_file:
+        raise TimelapseError("Output file must end in .mp4")
+    if os.path.isdir(output_file):
+        raise TimelapseError(f"The output path is a folder, not a file: {output_file}")
+    if not output_file.lower().endswith(".mp4"):
+        raise TimelapseError("Output file must end in .mp4")
+    output_dir = os.path.dirname(os.path.abspath(output_file))
+    if not os.path.isdir(output_dir):
+        raise TimelapseError(f"The output folder does not exist: {output_dir}")
+
+
 def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
                      add_watermark=True, sort_mode="name", on_progress=None, is_cancelled=None,
                      jobs=None):
@@ -317,6 +333,8 @@ def render_timelapse(input_folder, output_file, fps, resolution_choice, *,
 
     def cancelled():
         return is_cancelled is not None and is_cancelled()
+
+    validate_paths(input_folder, output_file)
 
     images = sort_image_paths(find_images(input_folder), sort_mode)
     if not images:
