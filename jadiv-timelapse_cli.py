@@ -13,7 +13,7 @@ import signal
 import sys
 
 from timelapse_core import SORT_MODES, SORT_NAME
-from timelapse_render import (TimelapseCancelled, TimelapseError, render_timelapse,
+from timelapse_render import (TimelapseCancelled, TimelapseError, render_timelapse, validate_paths,
                               skipped_frames_message)
 
 # CLI resolution names -> labels understood by compute_target_resolution()
@@ -56,15 +56,12 @@ def build_parser():
 def validate_args(parser, args):
     if not 1 <= args.fps <= 120:
         parser.error("--fps must be between 1 and 120")
-    if not os.path.isdir(args.input_folder):
-        parser.error(f"input folder does not exist: {args.input_folder}")
-    if not args.output.lower().endswith(".mp4"):
-        parser.error("output must be an .mp4 file")
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be at least 1")
-    output_dir = os.path.dirname(os.path.abspath(args.output))
-    if not os.path.isdir(output_dir):
-        parser.error(f"output folder does not exist: {output_dir}")
+    try:
+        validate_paths(args.input_folder, args.output)
+    except TimelapseError as e:
+        parser.error(str(e))
 
 
 def main(argv=None):

@@ -249,3 +249,28 @@ def test_cancellation_stops_parallel_render(tmp_path):
     with pytest.raises(TimelapseCancelled):
         render_timelapse(str(photos), str(out), 5, "original", is_cancelled=is_cancelled, jobs=4)
     assert not out.exists()
+
+
+def _photos(tmp_path):
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    for i in range(2):
+        _solid(photos / f"{i}.png", (10, 20, 30))
+    return photos
+
+
+@pytest.mark.parametrize("make_out, message", [
+    (lambda t, p: t / "x.txt", "must end in .mp4"),
+    (lambda t, p: t / "nodir" / "x.mp4", "output folder does not exist"),
+    (lambda t, p: p, "output path is a folder"),
+])
+def test_render_validates_output_path_up_front(tmp_path, make_out, message):
+    photos = _photos(tmp_path)
+    with pytest.raises(TimelapseError, match=message):
+        render_timelapse(str(photos), str(make_out(tmp_path, photos)), 5, "Original", add_watermark=False)
+    assert not list(tmp_path.rglob(".timelapse-*"))
+
+
+def test_render_validates_missing_input_folder(tmp_path):
+    with pytest.raises(TimelapseError, match="input folder does not exist"):
+        render_timelapse(str(tmp_path / "missing"), str(tmp_path / "x.mp4"), 5, "Original", add_watermark=False)
