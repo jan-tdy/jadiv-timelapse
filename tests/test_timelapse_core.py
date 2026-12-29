@@ -38,6 +38,9 @@ def test_natural_sort_key_is_case_insensitive():
         # "720p"/"480p"/"240p" always denote the height (number of rows), regardless of orientation.
         (1920, 1080, "HD (720p)", (1280, 720)),
         (1080, 1920, "HD (720p)", (404, 720)),
+        # Exact 16:9 sources must not lose columns to float truncation (issue #53).
+        (4928, 2772, "HD (720p)", (1280, 720)),
+        (4928, 2772, "Full HD (Smooth playback)", (1920, 1080)),
         (1000, 750, "Low quality (240p - very small)", (320, 240)),
         # Odd aspect ratio - verifies the result is rounded to even numbers.
         (640, 427, "SD (480p - small)", (718, 480)),
@@ -178,3 +181,9 @@ def test_read_exif_datetime_handles_placeholder_and_missing(tmp_path):
 def test_sort_unknown_mode_raises(tmp_path):
     with pytest.raises(ValueError):
         sort_image_paths([], "random")
+
+
+def test_exact_16_9_source_fills_720p_canvas():
+    size = compute_target_resolution(4928, 2772, "HD (720p)")
+    assert size == (1280, 720)
+    assert compute_letterbox_layout(4928, 2772, *size) == (1280, 720, 0, 0)

@@ -119,27 +119,27 @@ def compute_target_resolution(width, height, resolution_choice):
         long_side = 1920
         if is_portrait:
             target_height = long_side
-            target_width = int((long_side / height) * width)
+            target_width = long_side * width // height
         else:
             target_width = long_side
-            target_height = int((long_side / width) * height)
+            target_height = long_side * height // width
     elif "4K" in resolution_choice:
         long_side = 3840
         if is_portrait:
             target_height = long_side
-            target_width = int((long_side / height) * width)
+            target_width = long_side * width // height
         else:
             target_width = long_side
-            target_height = int((long_side / width) * height)
+            target_height = long_side * height // width
     elif "720p" in resolution_choice:
         target_height = 720
-        target_width = int((720 / height) * width)
+        target_width = 720 * width // height
     elif "480p" in resolution_choice:
         target_height = 480
-        target_width = int((480 / height) * width)
+        target_width = 480 * width // height
     elif "240p" in resolution_choice:
         target_height = 240
-        target_width = int((240 / height) * width)
+        target_width = 240 * width // height
 
     # Bound frames for video encoders and keep tiny dimensions valid after even rounding.
     scale = min(1.0, 8192 / max(target_width, target_height))
